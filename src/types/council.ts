@@ -37,6 +37,12 @@ export type ModelRun = {
   modelLabel: string;
   provider: string;
   thinking: boolean;
+  process: {
+    steps: string[];
+    searchKeywords: string[];
+    reviewedSources: string[];
+    currentStep: string;
+  };
   latencyMs: number;
   usage: {
     promptTokens: number;
@@ -90,6 +96,36 @@ export type CouncilRun = {
     totalCost: number;
     totalLatencyMs: number;
   };
+};
+
+export type ModelExecutionStatus = "queued" | "searching" | "writing" | "completed" | "failed";
+export type SynthesisExecutionStatus = "pending" | "running" | "completed" | "failed";
+export type CouncilJobStatus = "queued" | "running" | "synthesizing" | "completed" | "failed";
+
+export type ModelExecutionState = {
+  modelId: string;
+  modelLabel: string;
+  provider: string;
+  thinking: boolean;
+  status: ModelExecutionStatus;
+  stepCount: number;
+  lastStep: string;
+  steps: string[];
+  latencyMs: number;
+  report?: string;
+  error?: string;
+};
+
+export type CouncilJob = {
+  id: string;
+  status: CouncilJobStatus;
+  synthesisStatus: SynthesisExecutionStatus;
+  query: string;
+  createdAt: string;
+  updatedAt: string;
+  modelStates: ModelExecutionState[];
+  result?: CouncilRun;
+  error?: string;
 };
 
 export type CouncilRequest = {

@@ -1,9 +1,17 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
-import { DEFAULT_SYNTHESIS_MODEL, MODEL_CATALOG, getDefaultCouncilModels } from "@/lib/model-catalog";
-import type { ChatMessage, CouncilRun, ModelPreference } from "@/types/council";
+import {
+  getCouncilPreferences,
+  getDefaultCouncilPreferences,
+  readCouncilPersistedState,
+  updateCouncilPersistedState,
+} from "@/lib/council-storage";
+import type { ChatMessage, CouncilJob, CouncilRun, ModelPreference } from "@/types/council";
 
 type Thread = {
   id: string;
@@ -14,7 +22,10 @@ type Thread = {
   updatedAt: string;
 };
 
-const STORAGE_KEY = "model-council-clone-v1";
+type StartJobResponse = {
+  jobId: string;
+  job: CouncilJob;
+};
 
 function createId() {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -62,25 +73,6 @@ function formatTime(isoTime: string) {
   }).format(new Date(isoTime));
 }
 
-function inferProviderFromModelId(modelId: string) {
-  const provider = modelId.split("/")[0]?.trim();
-  if (!provider) {
-    return "Custom";
-  }
-  return provider.charAt(0).toUpperCase() + provider.slice(1);
-}
-
-function inferLabelFromModelId(modelId: string) {
-  const modelName = modelId.split("/")[1]?.trim();
-  if (!modelName) {
-    return modelId;
-  }
-  return modelName
-    .split("-")
-    .map((segment) => segment.charAt(0).toUpperCase() + segment.slice(1))
-    .join(" ");
-}
-
 function getThreadSubtitle(thread: Thread) {
   if (thread.messages.length === 0) {
     return "尚無提問";
@@ -89,12 +81,331 @@ function getThreadSubtitle(thread: Thread) {
   return thread.messages[thread.messages.length - 1].content.slice(0, 24);
 }
 
+const SEARCH_PREFIX = "搜尋關鍵詞：";
+const THINKING_PREFIX = "思考步驟：";
+const REVIEW_PREFIX = "審核來源：";
+
+type ProcessTrace = {
+  steps: string[];
+  currentStep: string;
+  searchKeywords: string[];
+  thinkingSteps: string[];
+  reviewedSources: string[];
+};
+
+function uniqueList(items: string[], limit = 12) {
+  return Array.from(new Set(items.map((item) => item.trim()).filter(Boolean))).slice(0, limit);
+}
+
+function parseProcessFromSteps(steps: string[], currentStep: string): ProcessTrace {
+  const searchKeywords = uniqueList(
+    steps.filter((step) => step.startsWith(SEARCH_PREFIX)).map((step) => step.slice(SEARCH_PREFIX.length)),
+    10,
+  );
+  const thinkingSteps = uniqueList(
+    steps.filter((step) => step.startsWith(THINKING_PREFIX)).map((step) => step.slice(THINKING_PREFIX.length)),
+    10,
+  );
+  const reviewedSources = uniqueList(
+    steps.filter((step) => step.startsWith(REVIEW_PREFIX)).map((step) => step.slice(REVIEW_PREFIX.length)),
+    10,
+  );
+
+  return {
+    steps,
+    currentStep,
+    searchKeywords,
+    thinkingSteps,
+    reviewedSources,
+  };
+}
+
+function extractHostLabel(url: string) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+function MarkdownBlock({ content }: { content: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        h2: ({ children }) => <h2 className="mt-6 mb-3 text-xl font-semibold text-slate-900 first:mt-0">{children}</h2>,
+        h3: ({ children }) => <h3 className="mt-5 mb-2 text-lg font-semibold text-slate-900">{children}</h3>,
+        p: ({ children }) => <p className="mb-3 whitespace-pre-wrap text-sm leading-7 text-slate-800">{children}</p>,
+        ul: ({ children }) => <ul className="mb-4 list-disc space-y-1 pl-5 text-sm text-slate-800">{children}</ul>,
+        ol: ({ children }) => <ol className="mb-4 list-decimal space-y-1 pl-5 text-sm text-slate-800">{children}</ol>,
+        li: ({ children }) => <li className="leading-7">{children}</li>,
+        table: ({ children }) => (
+          <div className="mb-5 overflow-x-auto rounded-xl border border-slate-200 bg-white">
+            <table className="min-w-full border-collapse text-sm">{children}</table>
+          </div>
+        ),
+        thead: ({ children }) => <thead className="bg-slate-100">{children}</thead>,
+        tbody: ({ children }) => <tbody className="bg-white">{children}</tbody>,
+        tr: ({ children }) => <tr className="border-b border-slate-200 align-top">{children}</tr>,
+        th: ({ children }) => <th className="px-3 py-2 text-left font-semibold text-slate-700">{children}</th>,
+        td: ({ children }) => <td className="px-3 py-2 text-slate-700">{children}</td>,
+        a: ({ href, children }) => (
+          <a
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            className="font-medium text-sky-700 underline decoration-dotted underline-offset-4"
+          >
+            {children}
+          </a>
+        ),
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+}
+
+function ProcessDetails({
+  trace,
+  statusLabel,
+}: {
+  trace: ProcessTrace;
+  statusLabel: string;
+}) {
+  return (
+    <div className="mt-3 space-y-3 rounded-2xl border border-slate-200 bg-slate-950 px-3 py-3 text-slate-100">
+      <div>
+        <p className="text-xs tracking-wide text-slate-400">搜尋中</p>
+        {trace.searchKeywords.length > 0 ? (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {trace.searchKeywords.map((keyword) => (
+              <span
+                key={keyword}
+                className="inline-flex items-center rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-xs text-slate-100"
+              >
+                ⌕ {keyword}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-slate-400">尚無搜尋關鍵詞。</p>
+        )}
+      </div>
+
+      <div>
+        <p className="text-xs tracking-wide text-slate-400">審核來源</p>
+        {trace.reviewedSources.length > 0 ? (
+          <ul className="mt-2 space-y-1.5">
+            {trace.reviewedSources.map((url) => (
+              <li key={url} className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs">
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center justify-between gap-2 text-slate-100 hover:text-sky-300"
+                >
+                  <span className="truncate">{extractHostLabel(url)}</span>
+                  <span className="truncate text-[11px] text-slate-400">{url.replace(/^https?:\/\//, "").slice(0, 56)}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-2 text-xs text-slate-400">尚無來源審核紀錄。</p>
+        )}
+      </div>
+
+      {trace.thinkingSteps.length > 0 && (
+        <div>
+          <p className="text-xs tracking-wide text-slate-400">思考策略</p>
+          <ul className="mt-2 space-y-1 text-xs text-slate-200">
+            {trace.thinkingSteps.map((step) => (
+              <li key={step} className="rounded-md bg-slate-900 px-2 py-1">
+                {step}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
+        <p className="text-[11px] uppercase tracking-wide text-slate-400">當前狀態</p>
+        <p className="mt-1 text-xs text-slate-100">{trace.currentStep || statusLabel}</p>
+      </div>
+    </div>
+  );
+}
+
+function ThinkingPanel({
+  job,
+  onViewResponse,
+}: {
+  job: CouncilJob;
+  onViewResponse: (args: { modelLabel: string; report: string }) => void;
+}) {
+  const [expandedByModel, setExpandedByModel] = useState<Record<string, boolean>>({});
+
+  const statusTone = (status: string) => {
+    if (status === "completed") {
+      return "text-emerald-700 bg-emerald-50 border-emerald-200";
+    }
+    if (status === "failed") {
+      return "text-rose-700 bg-rose-50 border-rose-200";
+    }
+    if (status === "writing") {
+      return "text-sky-700 bg-sky-50 border-sky-200";
+    }
+    if (status === "searching") {
+      return "text-amber-700 bg-amber-50 border-amber-200";
+    }
+    return "text-slate-600 bg-slate-100 border-slate-200";
+  };
+
+  const statusLabel = (status: string) => {
+    if (status === "queued") return "排隊中";
+    if (status === "searching") return "Searching";
+    if (status === "writing") return "Writing response";
+    if (status === "completed") return "Completed";
+    if (status === "failed") return "Failed";
+    return status;
+  };
+
+  return (
+    <article className="mr-auto w-full max-w-5xl rounded-2xl border border-slate-200 bg-white/95 p-4 shadow-sm">
+      <h3 className="text-lg font-semibold text-slate-900">Thinking</h3>
+      <p className="mt-1 text-sm text-slate-600">{job.query}</p>
+
+      <div className="mt-4 space-y-3">
+        {job.modelStates.map((model) => {
+          const expanded = Boolean(expandedByModel[model.modelId]);
+          const trace = parseProcessFromSteps(model.steps, model.lastStep);
+          const label = statusLabel(model.status);
+
+          return (
+            <div key={model.modelId} className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full border border-slate-300 bg-white px-3 py-1 text-sm font-medium">
+                    {model.modelLabel}
+                  </span>
+                  <span className="text-sm text-slate-500">{model.stepCount} steps</span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {model.status === "completed" && model.report ? (
+                    <button
+                      type="button"
+                      onClick={() => onViewResponse({ modelLabel: model.modelLabel, report: model.report! })}
+                      className="inline-flex h-9 min-w-[156px] items-center justify-center rounded-full border border-slate-300 bg-white px-3 text-sm font-medium hover:bg-slate-100"
+                    >
+                      View response
+                    </button>
+                  ) : (
+                    <span
+                      className={`inline-flex h-9 min-w-[156px] items-center justify-center rounded-full border px-3 text-xs font-medium ${statusTone(model.status)}`}
+                    >
+                      {label}
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    className="inline-flex h-9 min-w-[110px] items-center justify-center rounded-full border border-slate-300 bg-white px-3 text-xs font-medium hover:bg-slate-100"
+                    onClick={() =>
+                      setExpandedByModel((current) => ({
+                        ...current,
+                        [model.modelId]: !expanded,
+                      }))
+                    }
+                  >
+                    {expanded ? "收合過程" : "展開過程"}
+                  </button>
+                </div>
+              </div>
+
+              <p className="mt-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600">
+                {model.lastStep}
+              </p>
+
+              {expanded && <ProcessDetails trace={trace} statusLabel={label} />}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="mt-4 rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-3">
+        <p className="text-sm font-medium text-slate-700">
+          {job.synthesisStatus === "running"
+            ? "Synthesizing responses..."
+            : job.synthesisStatus === "completed"
+              ? "Synthesis completed"
+              : job.synthesisStatus === "failed"
+                ? "Synthesis failed"
+                : "Waiting for all model reports"}
+        </p>
+      </div>
+    </article>
+  );
+}
+
+function SourceRail({
+  citations,
+  compact = false,
+}: {
+  citations: CouncilRun["synthesis"]["citations"];
+  compact?: boolean;
+}) {
+  const formatHost = (url: string) => {
+    try {
+      return new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      return url;
+    }
+  };
+
+  return (
+    <article
+      className={`rounded-2xl border border-slate-200 bg-white/95 shadow-sm ${compact ? "p-3" : "p-4 xl:sticky xl:top-24"}`}
+    >
+      <header className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+        <h4 className="text-sm font-semibold tracking-wide text-slate-900">{citations.length} 個來源</h4>
+        <span className="rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-500">
+          Sources
+        </span>
+      </header>
+
+      <div className="mt-2 max-h-[65vh] space-y-2 overflow-y-auto pr-1">
+        {citations.map((citation) => (
+          <a
+            key={citation.url}
+            href={citation.url}
+            target="_blank"
+            rel="noreferrer"
+            className="block rounded-xl border border-slate-200 bg-slate-50 p-3 transition hover:border-sky-300 hover:bg-sky-50/70"
+          >
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{formatHost(citation.url)}</p>
+            <p className="mt-1 line-clamp-2 text-sm font-medium leading-6 text-slate-900">{citation.title}</p>
+            {citation.claim && <p className="mt-1 line-clamp-3 text-xs leading-5 text-slate-600">{citation.claim}</p>}
+            <p className="mt-2 text-[11px] text-slate-500">支持模型：{citation.supportedByModels.join("、")}</p>
+          </a>
+        ))}
+      </div>
+    </article>
+  );
+}
+
 function RunPanel({ run }: { run: CouncilRun }) {
+  const [viewer, setViewer] = useState<{ label: string; content: string } | null>(null);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [expandedByModel, setExpandedByModel] = useState<Record<string, boolean>>({});
+  const hasSources = run.synthesis.citations.length > 0;
+
   return (
     <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Council Synthesis</p>
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Model Synthesis</p>
           <h3 className="text-lg font-semibold text-slate-900">綜合研判</h3>
         </div>
         <div className="flex flex-wrap gap-2 text-xs text-slate-600">
@@ -105,125 +416,136 @@ function RunPanel({ run }: { run: CouncilRun }) {
         </div>
       </header>
 
-      <p className="mt-4 whitespace-pre-wrap text-sm leading-7 text-slate-800">{run.synthesis.finalAnswer}</p>
-
-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <article className="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
-          <h4 className="text-sm font-semibold text-emerald-900">模型共識</h4>
-          <ul className="mt-2 space-y-2 text-sm text-emerald-900">
-            {run.synthesis.consensus.map((item, index) => (
-              <li key={`${item.point}-${index}`} className="rounded-lg bg-white/80 p-2">
-                <p>{item.point}</p>
-                <p className="mt-1 text-xs text-emerald-800">支持模型：{item.supportingModels.join("、")}</p>
-              </li>
-            ))}
-          </ul>
-        </article>
-
-        <article className="rounded-xl border border-amber-200 bg-amber-50 p-3">
-          <h4 className="text-sm font-semibold text-amber-900">模型分歧</h4>
-          <div className="mt-2 space-y-2 text-sm text-amber-900">
-            {run.synthesis.disagreements.length === 0 ? (
-              <p className="rounded-lg bg-white/80 p-2">目前沒有顯著分歧。</p>
-            ) : (
-              run.synthesis.disagreements.map((item, index) => (
-                <div key={`${item.topic}-${index}`} className="rounded-lg bg-white/80 p-2">
-                  <p className="font-medium">{item.topic}</p>
-                  {item.positions.map((position) => (
-                    <p key={`${position.model}-${position.stance}`} className="mt-1 text-xs">
-                      {position.model}：{position.stance}
-                    </p>
-                  ))}
-                </div>
-              ))
-            )}
-          </div>
-        </article>
+      <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
+        <MarkdownBlock content={run.synthesis.finalAnswer} />
       </div>
 
-      {run.synthesis.citations.length > 0 && (
-        <article className="mt-4 rounded-xl border border-sky-200 bg-sky-50 p-3">
-          <h4 className="text-sm font-semibold text-sky-900">引用來源</h4>
-          <ul className="mt-2 space-y-2">
-            {run.synthesis.citations.map((citation) => (
-              <li key={citation.url} className="rounded-lg bg-white/90 p-2 text-sm">
-                <a
-                  className="font-medium text-sky-700 underline decoration-dotted underline-offset-4"
-                  href={citation.url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {citation.title}
-                </a>
-                <p className="mt-1 text-slate-700">{citation.claim}</p>
-                <p className="mt-1 text-xs text-slate-500">支持模型：{citation.supportedByModels.join("、")}</p>
-              </li>
-            ))}
-          </ul>
-        </article>
+      {hasSources && (
+        <div className="mt-3">
+          <button
+            type="button"
+            onClick={() => setSourcesOpen(true)}
+            className="inline-flex items-center rounded-full border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium hover:bg-slate-100"
+          >
+            來源（{run.synthesis.citations.length}）
+          </button>
+        </div>
       )}
 
       <article className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
-        <h4 className="text-sm font-semibold text-slate-900">各模型輸出</h4>
+        <h4 className="text-sm font-semibold text-slate-900">各模型輸出（完整報告）</h4>
         <div className="mt-3 space-y-3">
-          {run.modelRuns.map((modelRun) => (
-            <details key={modelRun.modelId} className="rounded-lg border border-slate-200 bg-white p-3" open>
-              <summary className="cursor-pointer list-none">
+          {run.modelRuns.map((modelRun) => {
+            const expanded = Boolean(expandedByModel[modelRun.modelId]);
+            const processSteps = modelRun.process?.steps ?? [];
+            const processCurrent = modelRun.process?.currentStep ?? processSteps[processSteps.length - 1] ?? "已完成";
+            const parsed = parseProcessFromSteps(processSteps, processCurrent);
+            const trace: ProcessTrace = {
+              steps: processSteps,
+              currentStep: processCurrent,
+              searchKeywords: modelRun.process?.searchKeywords ?? parsed.searchKeywords,
+              thinkingSteps: parsed.thinkingSteps,
+              reviewedSources: modelRun.process?.reviewedSources ?? parsed.reviewedSources,
+            };
+
+            return (
+              <div key={modelRun.modelId} className="rounded-lg border border-slate-200 bg-white p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-medium text-slate-900">{modelRun.modelLabel}</p>
-                  <div className="flex gap-2 text-xs text-slate-600">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                     <span className="rounded-full bg-slate-100 px-2 py-1">{modelRun.provider}</span>
-                    <span className="rounded-full bg-slate-100 px-2 py-1">
-                      Thinking {modelRun.thinking ? "ON" : "OFF"}
-                    </span>
-                    <span className="rounded-full bg-slate-100 px-2 py-1">{formatPercent(modelRun.analysis.confidence)}</span>
+                    <span className="rounded-full bg-slate-100 px-2 py-1">Thinking {modelRun.thinking ? "ON" : "OFF"}</span>
+                    <span className="rounded-full bg-slate-100 px-2 py-1">{modelRun.latencyMs} ms</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedByModel((current) => ({
+                          ...current,
+                          [modelRun.modelId]: !expanded,
+                        }))
+                      }
+                      className="rounded-full border border-slate-300 bg-white px-3 py-1 font-medium hover:bg-slate-100"
+                    >
+                      {expanded ? "收合過程" : "展開過程"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setViewer({
+                          label: modelRun.modelLabel,
+                          content: modelRun.rawText || modelRun.analysis.answer,
+                        })
+                      }
+                      className="rounded-full border border-slate-300 bg-white px-3 py-1 font-medium hover:bg-slate-100"
+                    >
+                      View response
+                    </button>
                   </div>
                 </div>
-              </summary>
-
-              <p className="mt-2 text-sm text-slate-700">{modelRun.analysis.answer}</p>
-              <div className="mt-2 grid gap-2 md:grid-cols-2">
-                <div className="rounded-md bg-slate-50 p-2">
-                  <p className="text-xs font-semibold text-slate-600">關鍵點</p>
-                  {modelRun.analysis.keyPoints.map((point, index) => (
-                    <p key={`${point}-${index}`} className="mt-1 text-xs text-slate-700">
-                      {index + 1}. {point}
-                    </p>
-                  ))}
-                </div>
-                <div className="rounded-md bg-rose-50 p-2">
-                  <p className="text-xs font-semibold text-rose-700">風險提醒</p>
-                  {modelRun.analysis.risks.map((risk, index) => (
-                    <p key={`${risk}-${index}`} className="mt-1 text-xs text-rose-700">
-                      {index + 1}. {risk}
-                    </p>
-                  ))}
-                </div>
+                {modelRun.error && <p className="mt-2 text-xs text-rose-600">{modelRun.error}</p>}
+                {expanded && <ProcessDetails trace={trace} statusLabel={processCurrent} />}
               </div>
-
-              {modelRun.error && <p className="mt-2 text-xs text-red-600">警告：{modelRun.error}</p>}
-            </details>
-          ))}
+            );
+          })}
         </div>
       </article>
+
+      {hasSources && sourcesOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/45">
+          <div className="ml-auto h-full w-full max-w-md border-l border-slate-300 bg-white p-3 shadow-2xl">
+            <header className="mb-3 flex items-center justify-between border-b border-slate-200 pb-2">
+              <h5 className="text-sm font-semibold text-slate-900">{run.synthesis.citations.length} 個來源</h5>
+              <button
+                type="button"
+                className="rounded-full border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100"
+                onClick={() => setSourcesOpen(false)}
+              >
+                關閉
+              </button>
+            </header>
+            <SourceRail citations={run.synthesis.citations} compact />
+          </div>
+        </div>
+      )}
+
+      {viewer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4">
+          <div className="max-h-[90vh] w-full max-w-4xl overflow-hidden rounded-2xl border border-slate-300 bg-white shadow-2xl">
+            <header className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+              <h5 className="text-lg font-semibold text-slate-900">{viewer.label}</h5>
+              <button
+                type="button"
+                onClick={() => setViewer(null)}
+                className="rounded-full border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100"
+              >
+                關閉
+              </button>
+            </header>
+            <div className="max-h-[80vh] overflow-y-auto px-4 py-4">
+              <MarkdownBlock content={viewer.content} />
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
 
 export function CouncilApp() {
+  const defaultPreferences = getDefaultCouncilPreferences();
   const [threads, setThreads] = useState<Thread[]>(() => [createEmptyThread()]);
   const [activeThreadId, setActiveThreadId] = useState<string>("");
   const [composer, setComposer] = useState("");
-  const [models, setModels] = useState<ModelPreference[]>(MODEL_CATALOG);
-  const [synthesisModel, setSynthesisModel] = useState(DEFAULT_SYNTHESIS_MODEL);
-  const [webSearch, setWebSearch] = useState(true);
+  const [models, setModels] = useState<ModelPreference[]>(defaultPreferences.models);
+  const [synthesisModel, setSynthesisModel] = useState(defaultPreferences.synthesisModel);
+  const [webSearch, setWebSearch] = useState(defaultPreferences.webSearch);
+  const [hydrated, setHydrated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>("");
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [customModelId, setCustomModelId] = useState("");
-  const [customModelLabel, setCustomModelLabel] = useState("");
-  const [customModelProvider, setCustomModelProvider] = useState("");
-  const [customThinking, setCustomThinking] = useState(false);
+  const [activeJob, setActiveJob] = useState<CouncilJob | null>(null);
+  const [jobViewer, setJobViewer] = useState<{ modelLabel: string; report: string } | null>(null);
+
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeThread = useMemo(
@@ -234,50 +556,19 @@ export function CouncilApp() {
   const enabledModels = useMemo(() => models.filter((model) => model.enabled), [models]);
 
   useEffect(() => {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const defaults = getDefaultCouncilModels();
-      setModels((current) =>
-        current.map((model) => ({
-          ...model,
-          enabled: defaults.some((candidate) => candidate.id === model.id),
-        })),
-      );
-      return;
+    const persisted = readCouncilPersistedState();
+    if (Array.isArray(persisted?.threads) && persisted.threads.length > 0) {
+      setThreads(persisted.threads as Thread[]);
+    }
+    if (typeof persisted?.activeThreadId === "string") {
+      setActiveThreadId(persisted.activeThreadId);
     }
 
-    try {
-      const parsed = JSON.parse(raw) as {
-        threads?: Thread[];
-        activeThreadId?: string;
-        models?: ModelPreference[];
-        synthesisModel?: string;
-        webSearch?: boolean;
-      };
-
-      if (Array.isArray(parsed.threads) && parsed.threads.length > 0) {
-        setThreads(parsed.threads);
-      }
-      if (typeof parsed.activeThreadId === "string") {
-        setActiveThreadId(parsed.activeThreadId);
-      }
-      if (Array.isArray(parsed.models)) {
-        setModels(
-          parsed.models.map((model) => ({
-            ...model,
-            isCustom: Boolean(model.isCustom),
-          })),
-        );
-      }
-      if (typeof parsed.synthesisModel === "string") {
-        setSynthesisModel(parsed.synthesisModel);
-      }
-      if (typeof parsed.webSearch === "boolean") {
-        setWebSearch(parsed.webSearch);
-      }
-    } catch {
-      // ignore invalid local storage
-    }
+    const preferences = getCouncilPreferences(persisted);
+    setModels(preferences.models);
+    setSynthesisModel(preferences.synthesisModel);
+    setWebSearch(preferences.webSearch);
+    setHydrated(true);
   }, []);
 
   useEffect(() => {
@@ -287,25 +578,30 @@ export function CouncilApp() {
   }, [threads, activeThreadId]);
 
   useEffect(() => {
-    if (threads.length === 0) {
+    if (!hydrated || threads.length === 0) {
       return;
     }
 
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        threads,
-        activeThreadId,
-        models,
-        synthesisModel,
-        webSearch,
-      }),
-    );
-  }, [threads, activeThreadId, models, synthesisModel, webSearch]);
+    updateCouncilPersistedState({
+      threads,
+      activeThreadId,
+      models,
+      synthesisModel,
+      webSearch,
+    });
+  }, [threads, activeThreadId, models, synthesisModel, webSearch, hydrated]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeThread?.messages.length, loading]);
+  }, [activeThread?.messages.length]);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+      }
+    };
+  }, []);
 
   const createThread = () => {
     const thread = createEmptyThread();
@@ -314,97 +610,75 @@ export function CouncilApp() {
     setError("");
   };
 
-  const updateActiveThread = (updater: (thread: Thread) => Thread) => {
-    setThreads((current) =>
-      current.map((thread) => {
-        if (thread.id !== activeThread.id) {
-          return thread;
-        }
-        return updater(thread);
-      }),
-    );
+  const updateThreadById = (threadId: string, updater: (thread: Thread) => Thread) => {
+    setThreads((current) => current.map((thread) => (thread.id === threadId ? updater(thread) : thread)));
   };
 
-  const toggleModel = (id: string) => {
-    setModels((current) => {
-      const target = current.find((model) => model.id === id);
-      if (!target) {
-        return current;
+  const finalizeThreadWithResult = (threadId: string, result: CouncilRun) => {
+    updateThreadById(threadId, (thread) => {
+      if (thread.runs.some((run) => run.id === result.id)) {
+        return thread;
       }
 
-      if (!target.enabled) {
-        const enabledCount = current.filter((model) => model.enabled).length;
-        if (enabledCount >= 3) {
-          setError("Council 模式需選擇 3 個模型；目前已達上限。可先取消一個再加入新模型。");
-          return current;
-        }
-      }
+      const assistantMessage: ChatMessage = {
+        id: createId(),
+        role: "assistant",
+        content: "已完成整合報告，請查看下方 Model Synthesis。",
+        createdAt: nowIso(),
+        runId: result.id,
+      };
 
-      return current.map((model) =>
-        model.id === id
-          ? {
-              ...model,
-              enabled: !model.enabled,
-            }
-          : model,
-      );
+      return {
+        ...thread,
+        messages: [...thread.messages, assistantMessage],
+        runs: [...thread.runs, result],
+        updatedAt: nowIso(),
+      };
     });
   };
 
-  const toggleThinking = (id: string) => {
-    setModels((current) =>
-      current.map((model) =>
-        model.id === id
-          ? {
-              ...model,
-              thinking: !model.thinking,
-            }
-          : model,
-      ),
-    );
+  const stopPolling = () => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
   };
 
-  const addCustomModel = () => {
-    const modelId = customModelId.trim();
-    const hasProviderSeparator = modelId.includes("/");
-    if (!modelId || !hasProviderSeparator) {
-      setError("模型 ID 格式需為 provider/model，例如 openai/gpt-5.2。");
-      return;
-    }
+  const pollJob = async (jobId: string, threadId: string) => {
+    try {
+      const response = await fetch(`/api/council?id=${encodeURIComponent(jobId)}`, { cache: "no-store" });
+      const payload = (await response.json()) as CouncilJob | { error?: string };
 
-    const duplicated = models.some((model) => model.id.toLowerCase() === modelId.toLowerCase());
-    if (duplicated) {
-      setError("這個模型 ID 已存在，請使用不同的模型。");
-      return;
-    }
+      if (!response.ok || !("id" in payload)) {
+        throw new Error("error" in payload ? payload.error : "查詢工作狀態失敗");
+      }
 
-    const label = customModelLabel.trim() || inferLabelFromModelId(modelId);
-    const provider = customModelProvider.trim() || inferProviderFromModelId(modelId);
+      setActiveJob(payload);
 
-    setModels((current) => [
-      ...current,
-      {
-        id: modelId,
-        label,
-        provider,
-        thinking: customThinking,
-        enabled: false,
-        isCustom: true,
-      },
-    ]);
+      if (payload.status === "completed" && payload.result) {
+        finalizeThreadWithResult(threadId, payload.result);
+        setLoading(false);
+        setActiveJob(null);
+        stopPolling();
+        return;
+      }
 
-    setCustomModelId("");
-    setCustomModelLabel("");
-    setCustomModelProvider("");
-    setCustomThinking(false);
-    setError("");
-  };
+      if (payload.status === "failed") {
+        setError(payload.error ?? "模型流程執行失敗");
+        setLoading(false);
+        setActiveJob(null);
+        stopPolling();
+        return;
+      }
 
-  const removeCustomModel = (id: string) => {
-    setModels((current) => current.filter((model) => !(model.id === id && model.isCustom)));
-
-    if (synthesisModel === id) {
-      setSynthesisModel(DEFAULT_SYNTHESIS_MODEL);
+      pollTimerRef.current = setTimeout(() => {
+        void pollJob(jobId, threadId);
+      }, 1200);
+    } catch (jobError) {
+      setError(jobError instanceof Error ? jobError.message : "輪詢失敗");
+      setLoading(false);
+      setActiveJob(null);
+      stopPolling();
     }
   };
 
@@ -415,13 +689,15 @@ export function CouncilApp() {
     }
 
     if (enabledModels.length !== 3) {
-      setError("Model Council 需要剛好 3 個啟用模型。");
+      setError("目前需要剛好 3 個啟用模型。");
       return;
     }
 
     setError("");
     setComposer("");
     setLoading(true);
+
+    const threadId = activeThread.id;
 
     const userMessage: ChatMessage = {
       id: createId(),
@@ -430,12 +706,10 @@ export function CouncilApp() {
       createdAt: nowIso(),
     };
 
-    const nextMessages = [...activeThread.messages, userMessage];
-
-    updateActiveThread((thread) => ({
+    updateThreadById(threadId, (thread) => ({
       ...thread,
       title: thread.messages.length === 0 ? query.slice(0, 20) : thread.title,
-      messages: nextMessages,
+      messages: [...thread.messages, userMessage],
       updatedAt: nowIso(),
     }));
 
@@ -457,29 +731,21 @@ export function CouncilApp() {
         }),
       });
 
-      const payload = (await response.json()) as CouncilRun | { error?: string };
-      if (!response.ok || !("id" in payload)) {
-        throw new Error("error" in payload ? payload.error : "請求失敗");
+      const payload = (await response.json()) as StartJobResponse | { error?: string };
+      if (!response.ok || !("jobId" in payload)) {
+        throw new Error("error" in payload ? payload.error : "啟動工作失敗");
       }
 
-      const assistantMessage: ChatMessage = {
-        id: createId(),
-        role: "assistant",
-        content: payload.synthesis.finalAnswer,
-        createdAt: nowIso(),
-        runId: payload.id,
-      };
-
-      updateActiveThread((thread) => ({
-        ...thread,
-        messages: [...thread.messages, assistantMessage],
-        runs: [...thread.runs, payload],
-        updatedAt: nowIso(),
-      }));
+      setActiveJob(payload.job);
+      stopPolling();
+      pollTimerRef.current = setTimeout(() => {
+        void pollJob(payload.jobId, threadId);
+      }, 700);
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : "送出失敗");
-    } finally {
       setLoading(false);
+      setActiveJob(null);
+      stopPolling();
     }
   };
 
@@ -493,15 +759,17 @@ export function CouncilApp() {
         <aside className="border-b border-slate-200/70 bg-white/70 p-4 backdrop-blur lg:border-r lg:border-b-0">
           <header className="flex items-center justify-between">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-700">Model Council</p>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-700">Model Research</p>
               <h1 className="text-xl font-semibold">Research Workspace</h1>
             </div>
             <button
               type="button"
-              className="rounded-full border border-slate-300 px-3 py-1 text-xs font-medium hover:bg-slate-100"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-300 text-base font-medium hover:bg-slate-100"
               onClick={createThread}
+              aria-label="新對話"
+              title="新對話"
             >
-              新對話
+              ＋
             </button>
           </header>
 
@@ -530,156 +798,32 @@ export function CouncilApp() {
 
         <main className="flex min-h-screen flex-col">
           <header className="sticky top-0 z-10 border-b border-slate-200/70 bg-white/80 px-4 py-3 backdrop-blur lg:px-8">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-white">Council mode</span>
-
-              <div className="relative">
-                <button
-                  type="button"
-                  className="rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium hover:bg-slate-100"
-                  onClick={() => setPickerOpen((open) => !open)}
-                >
-                  {enabledModels.length} models
-                </button>
-
-                {pickerOpen && (
-                  <div className="absolute left-0 mt-2 w-[360px] rounded-2xl border border-slate-200 bg-white p-3 shadow-xl">
-                    <div className="mb-2 flex items-center justify-between">
-                      <p className="text-sm font-semibold">模型席次（需 3 個）</p>
-                      <button
-                        type="button"
-                        className="text-xs text-slate-500 hover:text-slate-700"
-                        onClick={() => setPickerOpen(false)}
-                      >
-                        關閉
-                      </button>
-                    </div>
-
-                    <div className="space-y-2">
-                      {models.map((model) => (
-                        <div key={model.id} className="rounded-xl border border-slate-200 p-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <label className="flex items-center gap-2 text-sm">
-                              <input
-                                type="checkbox"
-                                checked={model.enabled}
-                                onChange={() => toggleModel(model.id)}
-                              />
-                              <span>{model.label}</span>
-                            </label>
-                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
-                              {model.provider}
-                            </span>
-                          </div>
-
-                          <div className="mt-2 flex items-center justify-between text-xs text-slate-600">
-                            <label className="flex items-center gap-2">
-                              <span>Thinking</span>
-                              <input
-                                type="checkbox"
-                                checked={model.thinking}
-                                onChange={() => toggleThinking(model.id)}
-                              />
-                            </label>
-
-                            {model.isCustom && (
-                              <button
-                                type="button"
-                                className="rounded-md border border-rose-200 px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-50"
-                                onClick={() => removeCustomModel(model.id)}
-                              >
-                                刪除
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3">
-                      <p className="text-xs font-semibold text-slate-700">新增自訂模型</p>
-                      <p className="mt-1 text-[11px] text-slate-500">ID 格式：`provider/model`，例如 `openai/gpt-5.2`</p>
-                      <div className="mt-2 space-y-2">
-                        <input
-                          value={customModelId}
-                          onChange={(event) => setCustomModelId(event.target.value)}
-                          placeholder="Model ID (required)"
-                          className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs outline-none ring-sky-400 focus:ring"
-                        />
-                        <div className="grid grid-cols-2 gap-2">
-                          <input
-                            value={customModelLabel}
-                            onChange={(event) => setCustomModelLabel(event.target.value)}
-                            placeholder="顯示名稱 (optional)"
-                            className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs outline-none ring-sky-400 focus:ring"
-                          />
-                          <input
-                            value={customModelProvider}
-                            onChange={(event) => setCustomModelProvider(event.target.value)}
-                            placeholder="Provider (optional)"
-                            className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs outline-none ring-sky-400 focus:ring"
-                          />
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <label className="flex items-center gap-2 text-xs text-slate-600">
-                            <span>預設 Thinking</span>
-                            <input
-                              type="checkbox"
-                              checked={customThinking}
-                              onChange={(event) => setCustomThinking(event.target.checked)}
-                            />
-                          </label>
-                          <button
-                            type="button"
-                            className="rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
-                            onClick={addCustomModel}
-                          >
-                            新增模型
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                <span className="rounded-full bg-slate-100 px-3 py-1">啟用模型 {enabledModels.length}/3</span>
+                <span className="rounded-full bg-slate-100 px-3 py-1">Synthesizer {synthesisModel}</span>
+                <span className="rounded-full bg-slate-100 px-3 py-1">Web search {webSearch ? "ON" : "OFF"}</span>
               </div>
-
-              <label className="ml-1 flex items-center gap-2 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium">
-                <input
-                  type="checkbox"
-                  checked={webSearch}
-                  onChange={(event) => setWebSearch(event.target.checked)}
-                />
-                Web search
-              </label>
-
-              <label className="flex items-center gap-2 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium">
-                Synthesizer
-                <select
-                  className="bg-transparent text-xs outline-none"
-                  value={synthesisModel}
-                  onChange={(event) => setSynthesisModel(event.target.value)}
-                >
-                  {models.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <Link
+                href="/settings"
+                className="rounded-full border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium hover:bg-slate-100"
+              >
+                設定
+              </Link>
             </div>
           </header>
 
           <section className="flex-1 space-y-4 overflow-y-auto px-4 py-5 lg:px-8">
             {activeThread.messages.length === 0 && (
               <div className="mx-auto max-w-3xl rounded-3xl border border-slate-200 bg-white/80 p-8 shadow-sm">
-                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">Model Council Clone</p>
+                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">Model Research</p>
                 <h2 className="mt-2 text-3xl font-semibold leading-tight">
                   三模型並行研究，
                   <br />
                   一次看共識與分歧
                 </h2>
                 <p className="mt-4 text-sm leading-7 text-slate-600">
-                  選 3 個模型同時回答，再由 Synthesizer 模型整合成一份可行動的研究結論。這個介面完整支援：模型切換、Thinking toggle、來源引用、以及逐模型明細檢視。
+                  每個模型會先產生完整報告，再由 Synthesizer 進行最終整合。你可在流程中追蹤各模型進度，完成後檢視各模型原文。
                 </p>
               </div>
             )}
@@ -688,7 +832,7 @@ export function CouncilApp() {
               const run = message.runId ? activeThread.runs.find((item) => item.id === message.runId) : undefined;
 
               return (
-                <article key={message.id} className={message.role === "user" ? "ml-auto max-w-2xl" : "mr-auto max-w-4xl"}>
+                <article key={message.id} className={message.role === "user" ? "ml-auto max-w-2xl" : "mr-auto max-w-5xl"}>
                   <div
                     className={`rounded-2xl px-4 py-3 text-sm leading-7 shadow-sm ${
                       message.role === "user"
@@ -704,9 +848,16 @@ export function CouncilApp() {
               );
             })}
 
-            {loading && (
+            {loading && activeJob && (
+              <ThinkingPanel
+                job={activeJob}
+                onViewResponse={({ modelLabel, report }) => setJobViewer({ modelLabel, report })}
+              />
+            )}
+
+            {loading && !activeJob && (
               <article className="mr-auto max-w-4xl rounded-2xl border border-slate-200 bg-white/90 px-4 py-3 text-sm text-slate-600 shadow-sm">
-                Council 正在彙整 3 個模型的輸出，請稍候...
+                正在建立研究工作...
               </article>
             )}
 
@@ -730,18 +881,40 @@ export function CouncilApp() {
               />
               <button
                 type="button"
-                className="h-11 rounded-full bg-slate-900 px-5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:bg-slate-400"
+                className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-slate-900 text-base font-medium text-white disabled:cursor-not-allowed disabled:bg-slate-400"
                 onClick={() => {
                   void submit();
                 }}
                 disabled={loading || composer.trim().length === 0}
+                aria-label="送出"
+                title="送出"
               >
-                送出
+                ➤
               </button>
             </div>
           </footer>
         </main>
       </div>
+
+      {jobViewer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4">
+          <div className="max-h-[90vh] w-full max-w-4xl overflow-hidden rounded-2xl border border-slate-300 bg-white shadow-2xl">
+            <header className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+              <h5 className="text-lg font-semibold text-slate-900">{jobViewer.modelLabel}</h5>
+              <button
+                type="button"
+                onClick={() => setJobViewer(null)}
+                className="rounded-full border border-slate-300 px-3 py-1 text-sm hover:bg-slate-100"
+              >
+                關閉
+              </button>
+            </header>
+            <div className="max-h-[80vh] overflow-y-auto px-4 py-4">
+              <MarkdownBlock content={jobViewer.report} />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

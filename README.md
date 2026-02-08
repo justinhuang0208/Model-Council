@@ -3,10 +3,12 @@
 這是一個高擬真複製 Perplexity Model Council 介面與核心流程的 Next.js 專案，支援：
 
 - 3 模型並行回答（OpenRouter）
-- 模型席次切換（固定 3 席）
+- 模型席次切換（固定 3 席，於設定頁管理）
 - 自訂模型列表（新增/刪除，持久化儲存）
 - 每模型 `Thinking` 開關
 - Web Search 插件開關
+- 工作流程進度追蹤（Searching / Writing / Synthesizing）
+- 各模型完成後可 `View response` 檢視完整原文報告
 - Synthesizer 模型整合最終答案
 - 顯示共識 / 分歧 / 引用來源 / 每模型明細
 - 多對話歷史（瀏覽器 localStorage）
@@ -41,6 +43,8 @@ npm run dev
 ```
 
 開啟 [http://localhost:3000](http://localhost:3000)。
+
+模型相關設定請到 [http://localhost:3000/settings](http://localhost:3000/settings)。
 
 ## 指令
 
@@ -78,7 +82,17 @@ Request body:
 }
 ```
 
-注意：`selectedModels` 必須剛好 3 個。
+注意：`selectedModels` 必須剛好 3 個。此端點會回傳 `jobId`（非最終結果）。
+
+### `GET /api/council?id=<jobId>`
+
+輪詢工作進度與最終結果，狀態包含：
+
+- `queued`
+- `running`
+- `synthesizing`
+- `completed`
+- `failed`
 
 ## 專案結構
 

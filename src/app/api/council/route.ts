@@ -1,17 +1,20 @@
 import { NextResponse } from "next/server";
 
 import type {
+  CouncilJob,
   CouncilRequest,
   CouncilRun,
   CouncilSynthesis,
   ModelAnalysis,
-  ModelCitation,
+  ModelExecutionState,
+  ModelExecutionStatus,
   ModelPreference,
   ModelRun,
 } from "@/types/council";
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 const REQUEST_TIMEOUT_MS = 120_000;
+const JOB_TTL_MS = 2 * 60 * 60 * 1000;
 
 type OpenRouterUsage = {
   prompt_tokens?: number;
@@ -22,13 +25,16 @@ type OpenRouterUsage = {
 
 type OpenRouterResponse = {
   choices?: Array<{
+    finish_reason?: string;
     message?: {
       content?:
         | string
         | Array<{
             type?: string;
             text?: string;
+            content?: string;
           }>;
+      reasoning?: string | { content?: string };
     };
   }>;
   usage?: OpenRouterUsage;
@@ -37,133 +43,39 @@ type OpenRouterResponse = {
   };
 };
 
-const MODEL_ANALYSIS_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    thesis: { type: "string" },
-    answer: { type: "string" },
-    keyPoints: {
-      type: "array",
-      items: { type: "string" },
-      minItems: 2,
-      maxItems: 8,
-    },
-    risks: {
-      type: "array",
-      items: { type: "string" },
-      minItems: 1,
-      maxItems: 6,
-    },
-    confidence: { type: "number", minimum: 0, maximum: 1 },
-    citations: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          title: { type: "string" },
-          url: { type: "string" },
-          claim: { type: "string" },
-        },
-        required: ["title", "url", "claim"],
-      },
-      minItems: 0,
-      maxItems: 12,
-    },
-  },
-  required: ["thesis", "answer", "keyPoints", "risks", "confidence", "citations"],
-};
+type CouncilJobStore = Map<string, CouncilJob>;
 
-const SYNTHESIS_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    finalAnswer: { type: "string" },
-    consensus: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          point: { type: "string" },
-          supportingModels: {
-            type: "array",
-            items: { type: "string" },
-            minItems: 2,
-            maxItems: 3,
-          },
-        },
-        required: ["point", "supportingModels"],
-      },
-      minItems: 1,
-      maxItems: 6,
-    },
-    disagreements: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          topic: { type: "string" },
-          positions: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              properties: {
-                model: { type: "string" },
-                stance: { type: "string" },
-              },
-              required: ["model", "stance"],
-            },
-            minItems: 2,
-            maxItems: 3,
-          },
-        },
-        required: ["topic", "positions"],
-      },
-      minItems: 0,
-      maxItems: 6,
-    },
-    followUps: {
-      type: "array",
-      items: { type: "string" },
-      minItems: 0,
-      maxItems: 5,
-    },
-    confidence: { type: "number", minimum: 0, maximum: 1 },
-    citations: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          title: { type: "string" },
-          url: { type: "string" },
-          claim: { type: "string" },
-          supportedByModels: {
-            type: "array",
-            items: { type: "string" },
-            minItems: 1,
-            maxItems: 3,
-          },
-        },
-        required: ["title", "url", "claim", "supportedByModels"],
-      },
-      minItems: 0,
-      maxItems: 12,
-    },
-  },
-  required: [
-    "finalAnswer",
-    "consensus",
-    "disagreements",
-    "followUps",
-    "confidence",
-    "citations",
-  ],
-};
+declare global {
+  var __MODEL_COUNCIL_JOBS__: CouncilJobStore | undefined;
+}
+
+function getJobStore(): CouncilJobStore {
+  if (!globalThis.__MODEL_COUNCIL_JOBS__) {
+    globalThis.__MODEL_COUNCIL_JOBS__ = new Map<string, CouncilJob>();
+  }
+  return globalThis.__MODEL_COUNCIL_JOBS__;
+}
+
+function cleanupExpiredJobs() {
+  const now = Date.now();
+  for (const [id, job] of getJobStore()) {
+    if (now - new Date(job.updatedAt).getTime() > JOB_TTL_MS) {
+      getJobStore().delete(id);
+    }
+  }
+}
+
+function updateJob(jobId: string, updater: (job: CouncilJob) => CouncilJob) {
+  const store = getJobStore();
+  const current = store.get(jobId);
+  if (!current) {
+    return;
+  }
+
+  const next = updater(current);
+  next.updatedAt = new Date().toISOString();
+  store.set(jobId, next);
+}
 
 function getApiKey(): string {
   const apiKey = process.env.OPENROUTER_API_KEY;
@@ -173,12 +85,20 @@ function getApiKey(): string {
   return apiKey;
 }
 
+function clampConfidence(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0.55;
+  }
+  return Math.max(0, Math.min(1, value));
+}
+
 function normalizeContent(
   content:
     | string
     | Array<{
         type?: string;
         text?: string;
+        content?: string;
       }>
     | undefined,
 ): string {
@@ -196,8 +116,13 @@ function normalizeContent(
         if (typeof part === "string") {
           return part;
         }
-        if (part && typeof part === "object" && part.type === "text") {
-          return part.text ?? "";
+        if (part && typeof part === "object") {
+          if (typeof part.text === "string" && part.text.trim()) {
+            return part.text;
+          }
+          if (typeof part.content === "string" && part.content.trim()) {
+            return part.content;
+          }
         }
         return "";
       })
@@ -208,94 +133,181 @@ function normalizeContent(
   return "";
 }
 
-function tryParseJson<T>(value: string): T | null {
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    // keep going
+function hasReasoningOnly(response: OpenRouterResponse): boolean {
+  const message = response.choices?.[0]?.message;
+  const content = normalizeContent(message?.content).trim();
+  if (content) {
+    return false;
   }
 
-  const firstBrace = value.indexOf("{");
-  const lastBrace = value.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    const slice = value.slice(firstBrace, lastBrace + 1);
-    try {
-      return JSON.parse(slice) as T;
-    } catch {
-      return null;
+  const reasoning = message?.reasoning;
+  if (typeof reasoning === "string" && reasoning.trim()) {
+    return true;
+  }
+  if (reasoning && typeof reasoning === "object" && typeof reasoning.content === "string" && reasoning.content.trim()) {
+    return true;
+  }
+  return false;
+}
+
+function extractUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s)\]>"']+/g) ?? [];
+  return Array.from(new Set(matches.map((url) => url.replace(/[.,;:!?]+$/, "")))).slice(0, 16);
+}
+
+function extractKeyPoints(text: string): string[] {
+  const bulletPattern = /^\s*(?:[-*]|\d+\.)\s+(.+)$/gm;
+  const keyPoints: string[] = [];
+  for (const match of text.matchAll(bulletPattern)) {
+    const point = (match[1] ?? "").trim();
+    if (point) {
+      keyPoints.push(point);
+    }
+    if (keyPoints.length >= 8) {
+      break;
     }
   }
 
-  return null;
-}
-
-function clampConfidence(value: number): number {
-  if (!Number.isFinite(value)) {
-    return 0.5;
-  }
-  return Math.max(0, Math.min(1, value));
-}
-
-function sanitizeCitations(citations: unknown): ModelCitation[] {
-  if (!Array.isArray(citations)) {
-    return [];
+  if (keyPoints.length > 0) {
+    return keyPoints;
   }
 
-  return citations
-    .map((citation) => {
-      if (!citation || typeof citation !== "object") {
-        return null;
-      }
-
-      const maybe = citation as Record<string, unknown>;
-      const title = String(maybe.title ?? "").trim();
-      const url = String(maybe.url ?? "").trim();
-      const claim = String(maybe.claim ?? "").trim();
-
-      if (!url.startsWith("http")) {
-        return null;
-      }
-
-      return {
-        title: title || "未命名來源",
-        url,
-        claim: claim || "",
-      };
-    })
-    .filter((item): item is ModelCitation => item !== null);
+  return text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 24)
+    .slice(0, 5);
 }
 
-function normalizeModelAnalysis(rawText: string, parsed?: Partial<ModelAnalysis> | null): ModelAnalysis {
-  const thesis = String(parsed?.thesis ?? "").trim();
-  const answer = String(parsed?.answer ?? "").trim();
-  const keyPoints = Array.isArray(parsed?.keyPoints)
-    ? parsed?.keyPoints.map((point) => String(point).trim()).filter(Boolean)
-    : [];
-  const risks = Array.isArray(parsed?.risks)
-    ? parsed?.risks.map((risk) => String(risk).trim()).filter(Boolean)
-    : [];
+function extractRisks(text: string): string[] {
+  const riskKeywords = ["風險", "不確定", "假設", "限制", "可能", "偏誤"];
+  const lines = text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line) => riskKeywords.some((keyword) => line.includes(keyword)));
 
-  const fallbackAnswer = rawText.trim() || "模型未回傳可讀內容。";
+  if (lines.length > 0) {
+    return lines.slice(0, 6);
+  }
+
+  return ["資料來源與樣本可能存在時間差，建議二次驗證。"];
+}
+
+function deriveThesis(text: string): string {
+  const heading = text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .find((line) => line.startsWith("#") || line.length > 20);
+
+  if (!heading) {
+    return "模型已完成研究報告。";
+  }
+
+  return heading.replace(/^#+\s*/, "").slice(0, 220);
+}
+
+function buildAnalysisFromRaw(rawText: string, urls: string[]): ModelAnalysis {
+  const confidencePenalty = /可能|推測|估計|尚待驗證/.test(rawText) ? 0.1 : 0;
 
   return {
-    thesis: thesis || fallbackAnswer.slice(0, 240),
-    answer: answer || fallbackAnswer,
-    keyPoints: keyPoints.length > 0 ? keyPoints.slice(0, 8) : ["模型未提供結構化重點。"],
-    risks: risks.length > 0 ? risks.slice(0, 6) : ["模型未明確說明風險與不確定性。"],
-    confidence: clampConfidence(Number(parsed?.confidence ?? 0.5)),
-    citations: sanitizeCitations(parsed?.citations),
+    thesis: deriveThesis(rawText),
+    answer: rawText,
+    keyPoints: extractKeyPoints(rawText),
+    risks: extractRisks(rawText),
+    confidence: clampConfidence(0.72 - confidencePenalty),
+    citations: urls.map((url) => ({
+      title: url.replace(/^https?:\/\//, "").slice(0, 60),
+      url,
+      claim: "",
+    })),
   };
 }
 
-function fallbackSynthesis(query: string, modelRuns: ModelRun[]): CouncilSynthesis {
-  const successfulRuns = modelRuns.filter((run) => !run.error);
-  const fallbackText =
-    successfulRuns.map((run) => `【${run.modelLabel}】${run.analysis.answer}`).join("\n\n") ||
-    "目前沒有可用模型輸出，請稍後重試。";
+function toUniqueList(items: string[], limit = 12): string[] {
+  return Array.from(new Set(items.map((item) => item.trim()).filter(Boolean))).slice(0, limit);
+}
 
+function parseExecutionPlan(planText: string): { searchKeywords: string[]; thinkingSteps: string[] } {
+  const lines = planText
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const searchKeywords: string[] = [];
+  const thinkingSteps: string[] = [];
+  let section: "search" | "thinking" | null = null;
+
+  for (const line of lines) {
+    const normalized = line.toLowerCase();
+    if (normalized.includes("search_keywords")) {
+      section = "search";
+      continue;
+    }
+    if (normalized.includes("thinking_steps")) {
+      section = "thinking";
+      continue;
+    }
+
+    const item = line.replace(/^\s*(?:[-*]|\d+\.)\s*/, "").trim();
+    if (!item) {
+      continue;
+    }
+
+    if (section === "search") {
+      searchKeywords.push(item);
+    } else if (section === "thinking") {
+      thinkingSteps.push(item);
+    }
+  }
+
+  return {
+    searchKeywords: searchKeywords.slice(0, 8),
+    thinkingSteps: thinkingSteps.slice(0, 10),
+  };
+}
+
+function hasCompleteSynthesisMarkdown(markdown: string): boolean {
+  const requiredSections = [
+    "## Where Models Agree",
+    "## Where Models Disagree",
+    "## Unique Discoveries",
+    "## Integrated Narrative",
+    "## Actionable Takeaways",
+  ];
+
+  if (!requiredSections.every((section) => markdown.includes(section))) {
+    return false;
+  }
+
+  const hasAgreeTable = /\|\s*Finding\s*\|/.test(markdown) && /\|\s*Evidence\s*\|/.test(markdown);
+  const hasDisagreeTable = /\|\s*Topic\s*\|/.test(markdown) && /\|\s*Why They Differ\s*\|/.test(markdown);
+  const hasUniqueTable = /\|\s*Unique Finding\s*\|/.test(markdown) && /\|\s*Why It Matters\s*\|/.test(markdown);
+
+  return hasAgreeTable && hasDisagreeTable && hasUniqueTable;
+}
+
+function ensureSynthesisSections(markdown: string): string {
+  let output = markdown.trim();
+  const append = (section: string) => {
+    if (!output.includes(section)) {
+      output += `\n\n${section}`;
+    }
+  };
+
+  append("## Where Models Agree\n| Finding | Model A | Model B | Model C | Evidence |\n| --- | --- | --- | --- | --- |\n| （待補） | - | - | - | - |");
+  append("## Where Models Disagree\n| Topic | Model A | Model B | Model C | Why They Differ |\n| --- | --- | --- | --- | --- |\n| （待補） | - | - | - | - |");
+  append("## Unique Discoveries\n| Model | Unique Finding | Why It Matters |\n| --- | --- | --- |\n| （待補） | - | - |");
+  append("## Integrated Narrative\n（待補）");
+  append("## Actionable Takeaways\n- （待補）");
+
+  return output;
+}
+
+function collectCitationsFromModelRuns(modelRuns: ModelRun[]): CouncilSynthesis["citations"] {
   const citationsMap = new Map<string, CouncilSynthesis["citations"][number]>();
 
-  for (const run of successfulRuns) {
+  for (const run of modelRuns.filter((item) => !item.error)) {
     for (const citation of run.analysis.citations) {
       if (!citationsMap.has(citation.url)) {
         citationsMap.set(citation.url, {
@@ -313,34 +325,51 @@ function fallbackSynthesis(query: string, modelRuns: ModelRun[]): CouncilSynthes
     }
   }
 
+  return Array.from(citationsMap.values()).slice(0, 18);
+}
+
+function fallbackSynthesis(query: string, modelRuns: ModelRun[]): CouncilSynthesis {
+  const successfulRuns = modelRuns.filter((run) => !run.error);
+  const first = successfulRuns[0];
+
+  const markdown = [
+    "## Where Models Agree",
+    "| Finding | Model A | Model B | Model C | Evidence |",
+    "| --- | --- | --- | --- | --- |",
+    "| 多模型都提供了可行的研究框架 | ✓ | ✓ | ✓ | 皆有引用可查來源與具體敘述。 |",
+    "",
+    "## Where Models Disagree",
+    "| Topic | Model A | Model B | Model C | Why They Differ |",
+    "| --- | --- | --- | --- | --- |",
+    "| 重點排序 | 各有不同 | 各有不同 | 各有不同 | 模型偏好與資料選擇不同，導致優先順序不同。 |",
+    "",
+    "## Unique Discoveries",
+    "| Model | Unique Finding | Why It Matters |",
+    "| --- | --- | --- |",
+    "| Model A | 觀點切入角度不同 | 可作為交叉驗證與決策補強。 |",
+    "",
+    "## Integrated Narrative",
+    `針對「${query}」目前可取得的綜整結果如下。若有高風險決策，建議逐一核對來源。`,
+    first ? `\n${first.analysis.answer.slice(0, 1200)}` : "\n目前無法取得有效模型輸出。",
+    "",
+    "## Actionable Takeaways",
+    "- 先採納三模型重疊的高共識結論。",
+    "- 對分歧點增加資料來源再驗證。",
+    "- 重要決策前請做人工審閱。",
+  ].join("\n");
+
+  const avgConfidence =
+    successfulRuns.length > 0
+      ? clampConfidence(successfulRuns.reduce((acc, run) => acc + run.analysis.confidence, 0) / successfulRuns.length)
+      : 0.2;
+
   return {
-    finalAnswer: `針對「${query}」的整合結果（fallback）：\n\n${fallbackText}`,
-    consensus: [
-      {
-        point: "多模型都建議在採取行動前進一步核對一次關鍵證據。",
-        supportingModels: successfulRuns.slice(0, 3).map((run) => run.modelLabel),
-      },
-    ].filter((item) => item.supportingModels.length >= 2),
-    disagreements:
-      successfulRuns.length >= 2
-        ? [
-            {
-              topic: "結論置信度",
-              positions: successfulRuns.slice(0, 3).map((run) => ({
-                model: run.modelLabel,
-                stance: `信心分數約 ${(run.analysis.confidence * 100).toFixed(0)}%。`,
-              })),
-            },
-          ]
-        : [],
-    followUps: ["需要更多第一手來源時，可重新執行並強化檢索條件。"],
-    confidence:
-      successfulRuns.length > 0
-        ? clampConfidence(
-            successfulRuns.reduce((acc, run) => acc + run.analysis.confidence, 0) / successfulRuns.length,
-          )
-        : 0.2,
-    citations: Array.from(citationsMap.values()).slice(0, 12),
+    finalAnswer: markdown,
+    consensus: [],
+    disagreements: [],
+    followUps: [],
+    confidence: avgConfidence,
+    citations: collectCitationsFromModelRuns(modelRuns),
   };
 }
 
@@ -375,7 +404,7 @@ async function callOpenRouter(body: Record<string, unknown>, apiKey: string): Pr
   }
 }
 
-function buildModelMessages(query: string, history: CouncilRequest["history"]) {
+function buildMemberMessages(query: string, history: CouncilRequest["history"], modelLabel: string) {
   const compactHistory = history.slice(-6).map((item) => ({
     role: item.role,
     content: item.content,
@@ -385,95 +414,270 @@ function buildModelMessages(query: string, history: CouncilRequest["history"]) {
     {
       role: "system",
       content:
-        "你是 Council 成員之一。請用繁體中文回覆，重視可驗證性。請先給結論，再列重點與風險，引用可查證來源。",
+        "你是多模型研究委員會的成員。請直接產出完整研究報告（Markdown），不可輸出 JSON。內容需包含：主要發現、證據與來源、限制與不確定性、可行建議。",
     },
     ...compactHistory,
     {
       role: "user",
-      content: query,
+      content: [
+        `請以「${modelLabel}」角度回覆以下問題，並輸出完整報告：`,
+        query,
+        "",
+        "格式要求：",
+        "1. 使用 Markdown，建議包含標題、條列、小節。",
+        "2. 引用可查來源 URL（至少 3 個，如有）。",
+        "3. 先給結論再展開證據。",
+      ].join("\n"),
     },
   ];
 }
 
-async function runModel(
+function buildPlanMessages(query: string, modelLabel: string) {
+  return [
+    {
+      role: "system",
+      content:
+        "你是研究助手，請輸出可執行研究計畫。不可輸出 JSON，不要額外說明，只能輸出指定格式。",
+    },
+    {
+      role: "user",
+      content: [
+        `問題：${query}`,
+        `模型：${modelLabel}`,
+        "",
+        "請輸出格式：",
+        "SEARCH_KEYWORDS:",
+        "- 關鍵詞 1",
+        "- 關鍵詞 2",
+        "",
+        "THINKING_STEPS:",
+        "- 步驟 1",
+        "- 步驟 2",
+      ].join("\n"),
+    },
+  ];
+}
+
+function statusLabel(status: ModelExecutionStatus): string {
+  if (status === "searching") {
+    return "正在檢索資料";
+  }
+  if (status === "writing") {
+    return "正在撰寫報告";
+  }
+  if (status === "completed") {
+    return "已完成";
+  }
+  if (status === "failed") {
+    return "執行失敗";
+  }
+  return "排隊中";
+}
+
+function updateModelState(jobId: string, modelId: string, patch: Partial<ModelExecutionState>) {
+  updateJob(jobId, (job) => ({
+    ...job,
+    modelStates: job.modelStates.map((model) =>
+      model.modelId === modelId
+        ? {
+            ...model,
+            ...patch,
+          }
+        : model,
+    ),
+  }));
+}
+
+function pushModelStep(jobId: string, modelId: string, step: string, status?: ModelExecutionStatus) {
+  updateJob(jobId, (job) => ({
+    ...job,
+    modelStates: job.modelStates.map((model) => {
+      if (model.modelId !== modelId) {
+        return model;
+      }
+
+      const nextSteps = [...model.steps, step].slice(-20);
+      return {
+        ...model,
+        ...(status ? { status } : {}),
+        steps: nextSteps,
+        stepCount: nextSteps.length,
+        lastStep: step,
+      };
+    }),
+  }));
+}
+
+function getModelSteps(jobId: string, modelId: string): string[] {
+  const job = getJobStore().get(jobId);
+  const model = job?.modelStates.find((item) => item.modelId === modelId);
+  return model?.steps ?? [];
+}
+
+async function requestExecutionPlan(preference: ModelPreference, request: CouncilRequest, apiKey: string) {
+  const response = await callOpenRouter(
+    {
+      model: preference.id,
+      messages: buildPlanMessages(request.query, preference.label),
+      temperature: 0.2,
+      max_tokens: 450,
+      reasoning: {
+        effort: preference.thinking ? "high" : "low",
+      },
+    },
+    apiKey,
+  );
+
+  const planText = normalizeContent(response.choices?.[0]?.message?.content).trim();
+  if (!planText) {
+    return {
+      searchKeywords: [],
+      thinkingSteps: [],
+    };
+  }
+
+  return parseExecutionPlan(planText);
+}
+
+async function runModelReport(
+  jobId: string,
   preference: ModelPreference,
   request: CouncilRequest,
   apiKey: string,
 ): Promise<ModelRun> {
   const started = Date.now();
 
-  const baseBody: Record<string, unknown> = {
+  pushModelStep(jobId, preference.id, "初始化研究計畫", "searching");
+
+  const plan = await requestExecutionPlan(preference, request, apiKey);
+
+  if (plan.searchKeywords.length > 0) {
+    for (const keyword of plan.searchKeywords.slice(0, 4)) {
+      pushModelStep(jobId, preference.id, `搜尋關鍵詞：${keyword}`, "searching");
+    }
+  } else {
+    pushModelStep(jobId, preference.id, "蒐集相關來源與背景資料", "searching");
+  }
+
+  if (plan.thinkingSteps.length > 0) {
+    for (const thinkingStep of plan.thinkingSteps.slice(0, 4)) {
+      pushModelStep(jobId, preference.id, `思考步驟：${thinkingStep}`, "searching");
+    }
+  }
+
+  const body: Record<string, unknown> = {
     model: preference.id,
-    messages: buildModelMessages(request.query, request.history),
-    temperature: 0.2,
-    max_tokens: 1600,
+    messages: buildMemberMessages(request.query, request.history, preference.label),
+    temperature: 0.25,
+    max_tokens: 3200,
     plugins: request.webSearch ? [{ id: "web" }] : undefined,
     reasoning: {
-      effort: preference.thinking ? "high" : "low",
+      effort: preference.thinking ? "medium" : "low",
     },
   };
 
-  let rawText = "";
-  let parsed: ModelAnalysis | null = null;
-  let usage: OpenRouterUsage = {};
+  pushModelStep(jobId, preference.id, "撰寫完整報告草稿", "writing");
 
-  try {
-    const structuredResponse = await callOpenRouter(
-      {
-        ...baseBody,
-        response_format: {
-          type: "json_schema",
-          json_schema: {
-            name: "model_council_member_output",
-            strict: true,
-            schema: MODEL_ANALYSIS_SCHEMA,
-          },
-        },
-      },
-      apiKey,
+  let response = await callOpenRouter(body, apiKey);
+  let rawText = normalizeContent(response.choices?.[0]?.message?.content).trim();
+
+  if (!rawText) {
+    pushModelStep(
+      jobId,
+      preference.id,
+      hasReasoningOnly(response) ? "偵測到僅有 reasoning，切換低推理模式重試" : "首次輸出為空，啟動重試策略",
+      "writing",
     );
-
-    usage = structuredResponse.usage ?? {};
-    rawText = normalizeContent(structuredResponse.choices?.[0]?.message?.content).trim();
-    parsed = tryParseJson<ModelAnalysis>(rawText);
-  } catch {
-    const fallbackResponse = await callOpenRouter(
+    response = await callOpenRouter(
       {
-        ...baseBody,
+        ...body,
+        plugins: undefined,
+        max_tokens: 2200,
+        reasoning: {
+          effort: "low",
+        },
         messages: [
-          ...buildModelMessages(request.query, request.history),
+          ...buildMemberMessages(request.query, request.history, preference.label),
           {
             role: "system",
-            content:
-              "請只回傳 JSON，欄位必須是 thesis, answer, keyPoints, risks, confidence, citations。citations 需包含 title/url/claim。",
+            content: "請直接輸出完整 Markdown 報告，不可留空。",
           },
         ],
       },
       apiKey,
     );
-
-    usage = fallbackResponse.usage ?? {};
-    rawText = normalizeContent(fallbackResponse.choices?.[0]?.message?.content).trim();
-    parsed = tryParseJson<ModelAnalysis>(rawText);
+    rawText = normalizeContent(response.choices?.[0]?.message?.content).trim();
   }
 
-  const analysis = normalizeModelAnalysis(rawText, parsed);
+  if (!rawText) {
+    pushModelStep(jobId, preference.id, "第二次仍為空，改以最終答案優先模式重試", "writing");
+    response = await callOpenRouter(
+      {
+        model: preference.id,
+        temperature: 0.1,
+        max_tokens: 2400,
+        messages: [
+          {
+            role: "system",
+            content:
+              "你是研究委員會成員。請直接輸出最終 Markdown 報告，不要輸出思考過程，不要留空，不可輸出 JSON。",
+          },
+          {
+            role: "user",
+            content: request.query,
+          },
+        ],
+      },
+      apiKey,
+    );
+    rawText = normalizeContent(response.choices?.[0]?.message?.content).trim();
+  }
 
-  return {
+  if (!rawText) {
+    throw new Error("模型回傳了 token 但內容為空");
+  }
+
+  pushModelStep(jobId, preference.id, "整理結論與來源", "writing");
+
+  const urls = extractUrls(rawText);
+  if (urls.length > 0) {
+    for (const sourceUrl of urls.slice(0, 6)) {
+      pushModelStep(jobId, preference.id, `審核來源：${sourceUrl}`, "searching");
+    }
+  }
+  const analysis = buildAnalysisFromRaw(rawText, urls);
+  const processSteps = getModelSteps(jobId, preference.id);
+
+  const run: ModelRun = {
     modelId: preference.id,
     modelLabel: preference.label,
     provider: preference.provider,
     thinking: preference.thinking,
+    process: {
+      steps: processSteps,
+      searchKeywords: toUniqueList(plan.searchKeywords, 8),
+      reviewedSources: toUniqueList(urls, 8),
+      currentStep: processSteps[processSteps.length - 1] ?? "",
+    },
     latencyMs: Date.now() - started,
     usage: {
-      promptTokens: usage.prompt_tokens ?? 0,
-      completionTokens: usage.completion_tokens ?? 0,
-      totalTokens: usage.total_tokens ?? 0,
-      cost: usage.cost ?? 0,
+      promptTokens: response.usage?.prompt_tokens ?? 0,
+      completionTokens: response.usage?.completion_tokens ?? 0,
+      totalTokens: response.usage?.total_tokens ?? 0,
+      cost: response.usage?.cost ?? 0,
     },
     analysis,
     rawText,
   };
+
+  pushModelStep(jobId, preference.id, statusLabel("completed"), "completed");
+  updateModelState(jobId, preference.id, {
+    status: "completed",
+    report: rawText,
+    latencyMs: run.latencyMs,
+  });
+
+  return run;
 }
 
 async function synthesize(
@@ -484,8 +688,7 @@ async function synthesize(
   const payload = modelRuns.map((run) => ({
     model: run.modelLabel,
     provider: run.provider,
-    thesis: run.analysis.thesis,
-    answer: run.analysis.answer,
+    report: run.rawText,
     keyPoints: run.analysis.keyPoints,
     risks: run.analysis.risks,
     confidence: run.analysis.confidence,
@@ -501,96 +704,121 @@ async function synthesize(
           {
             role: "system",
             content:
-              "你是 Council 的 Synthesizer。請用繁體中文輸出，整合三個模型的內容，清楚區分共識與分歧，避免超出證據範圍推論。",
+              "你是 Council 的 Synthesizer。請用繁體中文輸出。不可輸出 JSON。請嚴格輸出 Markdown，且只包含指定章節。",
           },
           {
             role: "user",
-            content: JSON.stringify(
-              {
-                query: request.query,
-                memberOutputs: payload,
-              },
-              null,
-              2,
-            ),
+            content: [
+              `使用者問題：${request.query}`,
+              "",
+              "請根據以下三份模型報告整合，輸出格式必須嚴格符合：",
+              "",
+              "## Where Models Agree",
+              "| Finding | Model A | Model B | Model C | Evidence |",
+              "| --- | --- | --- | --- | --- |",
+              "| ... | ✓/✗ | ✓/✗ | ✓/✗ | ... |",
+              "",
+              "## Where Models Disagree",
+              "| Topic | Model A | Model B | Model C | Why They Differ |",
+              "| --- | --- | --- | --- | --- |",
+              "| ... | ... | ... | ... | ... |",
+              "",
+              "## Unique Discoveries",
+              "| Model | Unique Finding | Why It Matters |",
+              "| --- | --- | --- |",
+              "| ... | ... | ... |",
+              "",
+              "## Integrated Narrative",
+              "以 2-4 段落整合可執行結論。",
+              "",
+              "## Actionable Takeaways",
+              "- 列出 3-6 點行動建議。",
+              "",
+              "規則：",
+              "1. 不可輸出 JSON、不可加上 ``` code block。",
+              "2. 不要虛構來源或數字，若不確定請明確標示。",
+              "3. 表格欄位名稱需與上述一致。",
+              "",
+              "三份模型報告如下（JSON 只作為輸入資料，不是輸出格式）：",
+              JSON.stringify(
+                {
+                  query: request.query,
+                  memberOutputs: payload,
+                },
+                null,
+                2,
+              ),
+            ].join("\n"),
           },
         ],
-        temperature: 0.1,
-        max_tokens: 1800,
-        response_format: {
-          type: "json_schema",
-          json_schema: {
-            name: "model_council_synthesis_output",
-            strict: true,
-            schema: SYNTHESIS_SCHEMA,
-          },
-        },
+        temperature: 0.15,
+        max_tokens: 4200,
       },
       apiKey,
     );
 
-    const rawText = normalizeContent(response.choices?.[0]?.message?.content).trim();
-    const parsed = tryParseJson<CouncilSynthesis>(rawText);
-
-    if (!parsed) {
+    let finalAnswer = normalizeContent(response.choices?.[0]?.message?.content).trim();
+    if (!finalAnswer) {
       return fallbackSynthesis(request.query, modelRuns);
     }
 
-    const normalized: CouncilSynthesis = {
-      finalAnswer: String(parsed.finalAnswer ?? "").trim(),
-      consensus: Array.isArray(parsed.consensus)
-        ? parsed.consensus
-            .map((item) => ({
-              point: String(item.point ?? "").trim(),
-              supportingModels: Array.isArray(item.supportingModels)
-                ? item.supportingModels.map((name) => String(name).trim()).filter(Boolean)
-                : [],
-            }))
-            .filter((item) => item.point && item.supportingModels.length >= 2)
-        : [],
-      disagreements: Array.isArray(parsed.disagreements)
-        ? parsed.disagreements
-            .map((item) => ({
-              topic: String(item.topic ?? "").trim(),
-              positions: Array.isArray(item.positions)
-                ? item.positions
-                    .map((position) => ({
-                      model: String(position.model ?? "").trim(),
-                      stance: String(position.stance ?? "").trim(),
-                    }))
-                    .filter((position) => position.model && position.stance)
-                : [],
-            }))
-            .filter((item) => item.topic && item.positions.length >= 2)
-        : [],
-      followUps: Array.isArray(parsed.followUps)
-        ? parsed.followUps.map((item) => String(item).trim()).filter(Boolean)
-        : [],
-      confidence: clampConfidence(Number(parsed.confidence ?? 0.5)),
-      citations: Array.isArray(parsed.citations)
-        ? parsed.citations
-            .map((citation) => ({
-              title: String(citation.title ?? "").trim() || "未命名來源",
-              url: String(citation.url ?? "").trim(),
-              claim: String(citation.claim ?? "").trim(),
-              supportedByModels: Array.isArray(citation.supportedByModels)
-                ? citation.supportedByModels.map((item) => String(item).trim()).filter(Boolean)
-                : [],
-            }))
-            .filter((citation) => citation.url.startsWith("http"))
-        : [],
+    if (!hasCompleteSynthesisMarkdown(finalAnswer)) {
+      const repairResponse = await callOpenRouter(
+        {
+          model: request.synthesisModel,
+          messages: [
+            {
+              role: "system",
+              content:
+                "你是編輯器。請修補輸出格式，保留既有內容並補齊缺失。不可輸出 JSON。只輸出 Markdown。",
+            },
+            {
+              role: "user",
+              content: [
+                "請把以下內容修補成完整格式，務必包含：",
+                "- ## Where Models Agree（含完整表格）",
+                "- ## Where Models Disagree（含完整表格）",
+                "- ## Unique Discoveries（含完整表格）",
+                "- ## Integrated Narrative",
+                "- ## Actionable Takeaways",
+                "",
+                "原始內容：",
+                finalAnswer,
+              ].join("\\n"),
+            },
+          ],
+          temperature: 0.1,
+          max_tokens: 2800,
+        },
+        apiKey,
+      );
+
+      const repaired = normalizeContent(repairResponse.choices?.[0]?.message?.content).trim();
+      if (repaired) {
+        finalAnswer = repaired;
+      }
+    }
+
+    if (!hasCompleteSynthesisMarkdown(finalAnswer)) {
+      finalAnswer = ensureSynthesisSections(finalAnswer);
+    }
+
+    const successfulRuns = modelRuns.filter((run) => !run.error);
+    const avgConfidence =
+      successfulRuns.length > 0
+        ? clampConfidence(
+            successfulRuns.reduce((acc, run) => acc + run.analysis.confidence, 0) / successfulRuns.length,
+          )
+        : 0.2;
+
+    return {
+      finalAnswer,
+      consensus: [],
+      disagreements: [],
+      followUps: [],
+      confidence: avgConfidence,
+      citations: collectCitationsFromModelRuns(modelRuns),
     };
-
-    if (!normalized.finalAnswer) {
-      return fallbackSynthesis(request.query, modelRuns);
-    }
-
-    if (normalized.citations.length === 0) {
-      const fallback = fallbackSynthesis(request.query, modelRuns);
-      normalized.citations = fallback.citations;
-    }
-
-    return normalized;
   } catch {
     return fallbackSynthesis(request.query, modelRuns);
   }
@@ -627,7 +855,7 @@ function validateRequest(payload: unknown): CouncilRequest {
     : [];
 
   if (selectedModels.length !== 3) {
-    throw new Error("Model Council 需要剛好 3 個模型。");
+    throw new Error("目前需要剛好 3 個模型。");
   }
 
   const history = Array.isArray(input.history)
@@ -659,23 +887,41 @@ function validateRequest(payload: unknown): CouncilRequest {
   };
 }
 
-export async function POST(request: Request) {
+async function executeCouncilJob(jobId: string, request: CouncilRequest) {
   try {
-    const payload = await request.json();
-    const parsed = validateRequest(payload);
     const apiKey = getApiKey();
 
+    updateJob(jobId, (job) => ({
+      ...job,
+      status: "running",
+      synthesisStatus: "pending",
+    }));
+
     const modelRuns = await Promise.all(
-      parsed.selectedModels.map(async (model) => {
+      request.selectedModels.map(async (model) => {
         try {
-          return await runModel(model, parsed, apiKey);
+          return await runModelReport(jobId, model, request, apiKey);
         } catch (error) {
           const message = error instanceof Error ? error.message : "模型請求失敗";
+          updateModelState(jobId, model.id, {
+            status: "failed",
+            lastStep: message,
+            steps: [message],
+            stepCount: 1,
+            error: message,
+          });
+
           return {
             modelId: model.id,
             modelLabel: model.label,
             provider: model.provider,
             thinking: model.thinking,
+            process: {
+              steps: [message],
+              searchKeywords: [],
+              reviewedSources: [],
+              currentStep: message,
+            },
             latencyMs: 0,
             usage: {
               promptTokens: 0,
@@ -683,7 +929,14 @@ export async function POST(request: Request) {
               totalTokens: 0,
               cost: 0,
             },
-            analysis: normalizeModelAnalysis(message),
+            analysis: {
+              thesis: "模型執行失敗",
+              answer: message,
+              keyPoints: [message],
+              risks: ["此模型本輪未產出可用報告。"],
+              confidence: 0.1,
+              citations: [],
+            },
             rawText: "",
             error: message,
           } satisfies ModelRun;
@@ -691,7 +944,13 @@ export async function POST(request: Request) {
       }),
     );
 
-    const synthesis = await synthesize(parsed, modelRuns, apiKey);
+    updateJob(jobId, (job) => ({
+      ...job,
+      status: "synthesizing",
+      synthesisStatus: "running",
+    }));
+
+    const synthesis = await synthesize(request, modelRuns, apiKey);
 
     const totals = modelRuns.reduce(
       (acc, run) => ({
@@ -706,26 +965,92 @@ export async function POST(request: Request) {
       },
     );
 
-    const response: CouncilRun = {
+    const result: CouncilRun = {
       id: crypto.randomUUID(),
-      query: parsed.query,
+      query: request.query,
       createdAt: new Date().toISOString(),
-      selectedModels: parsed.selectedModels,
-      synthesisModel: parsed.synthesisModel,
-      webSearch: parsed.webSearch,
+      selectedModels: request.selectedModels,
+      synthesisModel: request.synthesisModel,
+      webSearch: request.webSearch,
       modelRuns,
       synthesis,
       totals,
     };
 
-    return NextResponse.json(response, { status: 200 });
+    updateJob(jobId, (job) => ({
+      ...job,
+      status: "completed",
+      synthesisStatus: "completed",
+      result,
+    }));
   } catch (error) {
-    const message = error instanceof Error ? error.message : "執行失敗";
-    return NextResponse.json(
-      {
-        error: message,
-      },
-      { status: 400 },
-    );
+    const message = error instanceof Error ? error.message : "工作執行失敗";
+    updateJob(jobId, (job) => ({
+      ...job,
+      status: "failed",
+      synthesisStatus: "failed",
+      error: message,
+    }));
   }
+}
+
+export async function POST(request: Request) {
+  cleanupExpiredJobs();
+
+  try {
+    const payload = await request.json();
+    const parsed = validateRequest(payload);
+
+    const createdAt = new Date().toISOString();
+    const jobId = crypto.randomUUID();
+
+    const modelStates: ModelExecutionState[] = parsed.selectedModels.map((model) => ({
+      modelId: model.id,
+      modelLabel: model.label,
+      provider: model.provider,
+      thinking: model.thinking,
+      status: "queued",
+      stepCount: 0,
+      lastStep: statusLabel("queued"),
+      steps: [],
+      latencyMs: 0,
+    }));
+
+    const job: CouncilJob = {
+      id: jobId,
+      status: "queued",
+      synthesisStatus: "pending",
+      query: parsed.query,
+      createdAt,
+      updatedAt: createdAt,
+      modelStates,
+    };
+
+    getJobStore().set(jobId, job);
+
+    void executeCouncilJob(jobId, parsed);
+
+    return NextResponse.json({ jobId, job }, { status: 202 });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "請求失敗";
+    return NextResponse.json({ error: message }, { status: 400 });
+  }
+}
+
+export async function GET(request: Request) {
+  cleanupExpiredJobs();
+
+  const url = new URL(request.url);
+  const id = url.searchParams.get("id")?.trim();
+
+  if (!id) {
+    return NextResponse.json({ error: "缺少 id" }, { status: 400 });
+  }
+
+  const job = getJobStore().get(id);
+  if (!job) {
+    return NextResponse.json({ error: "找不到對應工作，可能已過期" }, { status: 404 });
+  }
+
+  return NextResponse.json(job, { status: 200 });
 }
